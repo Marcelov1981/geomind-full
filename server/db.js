@@ -158,8 +158,50 @@ class SQLiteAdapter {
 const sqliteAdapter = isPostgres ? null : new SQLiteAdapter(sqliteFilename);
 const pgAdapter = isPostgres ? knex({ client: 'pg', connection: configuredUrl, pool: { min: 1, max: Number(process.env.DB_POOL_MAX || 10) }, acquireConnectionTimeout: 10000 }) : null;
 
+function wrapPgInsert(builder, originalInsert) {
+  return function insert(...args) {
+    const query = originalInsert.apply(builder, args).returning('id');
+    return {
+      then(resolve, reject) {
+        query.then((rows) => resolve(rows.map((r) => r.id)), reject);
+      },
+      catch(reject) { return this.then(undefined, reject); },
+      finally(cb) { return this.then((v) => { cb?.(); return v; }, (e) => { cb?.(); throw e; }); },
+      returning(...retArgs) { return query.returning(...retArgs); },
+    };
+  };
+}
+
+function wrapPgBuilder(builder) {
+  if (builder.__geomindWrapped) return builder;
+  const originalInsert = builder.insert.bind(builder);
+  builder.insert = wrapPgInsert(builder, originalInsert);
+  builder.__geomindWrapped = true;
+  return builder;
+}
+
+function createPgDb(knexInstance) {
+  const dbFn = (table) => wrapPgBuilder(knexInstance(table));
+  dbFn.schema = knexInstance.schema;
+  dbFn.fn = knexInstance.fn;
+  dbFn.raw = knexInstance.raw.bind(knexInstance);
+  dbFn.destroy = knexInstance.destroy.bind(knexInstance);
+  dbFn.transaction = (callback) => knexInstance.transaction(async (trx) => {
+    const wrappedTrx = (table) => wrapPgBuilder(trx(table));
+    wrappedTrx.schema = trx.schema;
+    wrappedTrx.fn = trx.fn;
+    wrappedTrx.raw = trx.raw.bind(trx);
+    wrappedTrx.commit = trx.commit.bind(trx);
+    wrappedTrx.rollback = trx.rollback.bind(trx);
+    return callback(wrappedTrx);
+  });
+  return dbFn;
+}
+
+const pgDb = isPostgres ? createPgDb(pgAdapter) : null;
+
 export const db = isPostgres
-  ? pgAdapter
+  ? pgDb
   : Object.assign((table) => sqliteAdapter.query(table), {
       schema: sqliteAdapter.schema,
       fn: sqliteAdapter.fn,
